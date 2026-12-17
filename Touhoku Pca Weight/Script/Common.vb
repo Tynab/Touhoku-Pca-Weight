@@ -1,9 +1,7 @@
 ﻿Imports System.Console
 Imports System.ConsoleColor
-Imports System.Diagnostics.Process
 Imports System.IO
 Imports System.IO.Directory
-Imports System.Net
 Imports System.Runtime.CompilerServices
 Imports System.Threading.Thread
 Imports System.Windows.Forms
@@ -11,39 +9,22 @@ Imports System.Windows.Forms
 Friend Module Common
 #Region "Helper"
     ''' <summary>
-    ''' Check internet connection.
-    ''' </summary>
-    ''' <returns>Connection state.</returns>
-    Private Function IsNetAvail()
-        Dim objResp As WebResponse
-        Try
-            objResp = WebRequest.Create(New Uri(My.Resources.link_base)).GetResponse
-            objResp.Close()
-            objResp = Nothing
-            Return True
-        Catch ex As Exception
-            Return False
-        End Try
-    End Function
-
-    ''' <summary>
-    ''' Check update.
-    ''' </summary>
-    Private Sub ChkUpd()
-        HdrSty("アップデートの確認...")
-        If IsNetAvail() AndAlso Not (New WebClient).DownloadString(My.Resources.link_ver).Contains(My.Resources.app_ver) Then
-            MsgBox($"「{My.Resources.app_true_name}」新しいバージョンが利用可能！", 262144, Title:="更新")
-            Dim frmUpd = New FrmUpdate
-            frmUpd.ShowDialog()
-        End If
-    End Sub
-
-    ''' <summary>
     ''' Update valid license.
     ''' </summary>
     Friend Sub UpdVldLic()
         My.Settings.Chk_Key = True
         My.Settings.Save()
+    End Sub
+
+    ''' <summary>
+    ''' Carry the settings (licence included) over from the previous version after an update.
+    ''' </summary>
+    Friend Sub UpgradeSettings()
+        If My.Settings.UpgradeRequired Then
+            My.Settings.Upgrade()
+            My.Settings.UpgradeRequired = False
+            My.Settings.Save()
+        End If
     End Sub
 
     ''' <summary>
@@ -73,46 +54,165 @@ Friend Module Common
 
 #Region "Master"
     ''' <summary>
-    ''' End process.
-    ''' </summary>
-    ''' <param name="name">Process name.</param>
-    Friend Sub KillPrcs(name As String)
-        If GetProcessesByName(name).Count > 0 Then
-            For Each item In GetProcessesByName(name)
-                item.Kill()
-            Next
-        End If
-    End Sub
-
-    ''' <summary>
-    ''' Kill excel.
-    ''' </summary>
-    Private Sub KillXl()
-        Clear()
-        HdrSty("警告：このアプリケーションを使用する前に、すべての「エクセル」を閉じてください。「エンター」キーを押して続行します...")
-        ReadLine()
-        KillPrcs(XL_NAME)
-    End Sub
-
-    ''' <summary>
     ''' Run application.
     ''' </summary>
     Friend Sub RunApp()
-        ChkUpd()
-        KillXl()
-        Dim xlApp As New Microsoft.Office.Interop.Excel.Application
-        Dim ofd As New OpenFileDialog With {
+        HdrSty("アップデートの確認...")
+        CheckForUpdate()
+
+        Dim filePath = PickWorkbook()
+        If filePath Is Nothing Then
+            Return
+        End If
+
+        ' Look at the file first, so a problem shows up before any question is asked
+        Intro()
+        HdrSty("ファイルを確認しています..." & vbCrLf)
+        Dim info As WorkbookInfo
+        Try
+            info = Inspect(filePath)
+        Catch ex As Exception
+            ShowError($"「エクセル」ファイルを開けませんでした。{vbCrLf}{ex.Message}")
+            Return
+        End Try
+        If info.IsReadOnly OrElse (File.GetAttributes(filePath) And FileAttributes.ReadOnly) <> 0 Then
+            ShowError("このファイルは読み取り専用か、ほかの場所で開かれています。閉じてからもう一度実行してください。")
+            Return
+        End If
+        If info.SheetNames.Count = 0 Then
+            ShowError("このファイルにはシートがありません。")
+            Return
+        End If
+
+        Dim sheetIndex = ChooseSheet(info)
+        If Not ConfirmNotFilled(info.SheetNames(sheetIndex - 1)) Then
+            Return
+        End If
+
+        ' Ask every question first; Excel is only opened again to write the answers
+        Dim plan As New WritePlan
+        WtTouhokuPca(plan)
+
+        Intro()
+        HdrSty("保存しています..." & vbCrLf)
+        Dim backup = MakeBackup(filePath)
+        Do
+            Try
+                Apply(filePath, plan, sheetIndex)
+                Exit Do
+            Catch ex As Exception
+                If MessageBox.Show($"保存できませんでした。入力した内容はまだ残っています。{vbCrLf}{ex.Message}{vbCrLf}{vbCrLf}ファイルを閉じてから「再試行」を押してください。",
+                                   "エラー", MessageBoxButtons.RetryCancel, MessageBoxIcon.Error) <> DialogResult.Retry Then
+                    PrintPlan(plan)
+                    Return
+                End If
+            End Try
+        Loop
+
+        If backup IsNot Nothing Then
+            TitSty($"保存しました。元のファイルのコピー: {backup}{vbCrLf}")
+        End If
+        Try
+            Process.Start(filePath)
+        Catch ex As Exception
+            ShowError($"保存しましたが、ファイルを開けませんでした。{vbCrLf}{filePath}")
+        End Try
+    End Sub
+
+    ''' <summary>
+    ''' Let the user pick the workbook.
+    ''' </summary>
+    ''' <returns>Path, or Nothing when cancelled.</returns>
+    Private Function PickWorkbook() As String
+        Using ofd As New OpenFileDialog With {
             .Multiselect = False,
             .Title = "「エクセル」ドキュメントを開く",
             .Filter = "「エクセル」ドキュメント|*.xlsx;*.xls"
         }
-        If ofd.ShowDialog() = DialogResult.OK Then
-            Dim filePath = ofd.FileName
-            xlApp.Workbooks.Open(filePath)
-            WtTouhokuPca(xlApp)
-            xlApp.ActiveWorkbook.Close(SaveChanges:=True)
-            Process.Start(filePath)
+            Return If(ofd.ShowDialog() = DialogResult.OK, ofd.FileName, Nothing)
+        End Using
+    End Function
+
+    ''' <summary>
+    ''' Choose the worksheet to fill. With one sheet there is nothing to ask.
+    ''' </summary>
+    ''' <returns>1-based sheet index.</returns>
+    Private Function ChooseSheet(info As WorkbookInfo) As Integer
+        If info.SheetNames.Count = 1 Then
+            Return 1
         End If
+        Do
+            Intro()
+            WrngSty($"シートを選んでください（Enter = {info.ActiveIndex}）{vbCrLf}")
+            For i = 1 To info.SheetNames.Count
+                Dim mark = If(i = info.ActiveIndex, " *", "")
+                DescSty($"{vbTab}{i}: {info.SheetNames(i - 1)}{mark}{vbCrLf}")
+            Next
+            PrefInp(vbTab & "番号: ")
+            Dim n As Integer
+            If ParseCount(ReadInput(), n) Then
+                If n = 0 Then
+                    Return info.ActiveIndex
+                End If
+                If n <= info.SheetNames.Count Then
+                    Return n
+                End If
+            End If
+        Loop
+    End Function
+
+    ''' <summary>
+    ''' A sheet this app already filled (its name ends with 様邸) keeps the old value of every item
+    ''' answered 0 or left empty, so ask before going on.
+    ''' </summary>
+    ''' <returns>True to go on.</returns>
+    Private Function ConfirmNotFilled(sheetName As String) As Boolean
+        If Not sheetName.EndsWith("様邸", StringComparison.Ordinal) Then
+            Return True
+        End If
+        Return MessageBox.Show($"シート「{sheetName}」は入力済みのようです。{vbCrLf}0 または空欄にした項目は、前回の値のまま残ります。{vbCrLf}新しいテンプレートを使うことをおすすめします。続けますか？",
+                               "確認", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) = DialogResult.Yes
+    End Function
+
+    ''' <summary>
+    ''' Copy the workbook next to itself before it is overwritten.
+    ''' </summary>
+    ''' <returns>Path of the copy, or Nothing when it could not be made.</returns>
+    Private Function MakeBackup(filePath As String) As String
+        Try
+            Dim backup = Path.Combine(Path.GetDirectoryName(filePath),
+                                      $"{Path.GetFileNameWithoutExtension(filePath)}_backup{Path.GetExtension(filePath)}")
+            File.Copy(filePath, backup, True)
+            Return backup
+        Catch ex As Exception
+            Return Nothing
+        End Try
+    End Function
+
+    ''' <summary>
+    ''' When saving failed for good, show every answer so nothing typed is lost.
+    ''' </summary>
+    Private Sub PrintPlan(plan As WritePlan)
+        Clear()
+        ErrSty("保存できませんでした。入力した内容は次のとおりです（セル: 値）。" & vbCrLf)
+        If plan.SheetName IsNot Nothing Then
+            DescSty($"シート名: {plan.SheetName}{vbCrLf}")
+        End If
+        For Each w In plan.Writes
+            Dim value = If(w.Kind = CellWriteKind.Clear, "（空欄にする）", Convert.ToString(w.Value, Globalization.CultureInfo.InvariantCulture))
+            DescSty($"{w.Cell}: {value}{vbCrLf}")
+        Next
+        ErrSty("終了するには、任意のキーを押してください...")
+        WaitKey()
+    End Sub
+
+    ''' <summary>
+    ''' Show an error in the console and wait for a key.
+    ''' </summary>
+    Friend Sub ShowError(message As String)
+        ErrSty(vbCrLf & message & vbCrLf)
+        ErrSty("終了するには、任意のキーを押してください...")
+        WaitKey()
     End Sub
 #End Region
 
@@ -138,128 +238,20 @@ Friend Module Common
     End Sub
 
     ''' <summary>
-    ''' Header Yes/No question (1/0).
+    ''' Header Yes/No question (1/0). Asks again, in red, until the answer is 1 or 0 (full-width accepted).
     ''' </summary>
     ''' <param name="caption">Caption.</param>
-    ''' <returns>Answer value.</returns>
-    Friend Function HdrYNQ(caption As String)
-        Dim value = HdrDWrng(caption)
-        If value <> 0 Or value <> 1 Then
-            Do Until value = 0 Or value = 1
-                value = HdrDErr(caption)
-            Loop
-        End If
-        Return value
+    ''' <returns>True for 1.</returns>
+    Friend Function HdrYNQ(caption As String) As Boolean
+        Intro()
+        PrefSel(caption)
+        Dim yes As Boolean
+        Do Until ParseYesNo(ReadInput(), yes)
+            Intro()
+            PrefWrng(caption)
+        Loop
+        Return yes
     End Function
-
-    ''' <summary>
-    ''' Direct value to excel.
-    ''' </summary>
-    ''' <param name="xlApp">Excel application.</param>
-    ''' <param name="cell">Cell address.</param>
-    ''' <param name="value">Value.</param>
-    Friend Sub DctVal(xlApp As Microsoft.Office.Interop.Excel.Application, cell As String, value As Object)
-        xlApp.Range(cell).Activate()
-        xlApp.ActiveCell.FormulaR1C1 = value
-    End Sub
-
-    ''' <summary>
-    ''' Mod value to excel.
-    ''' </summary>
-    ''' <param name="xlApp">Excel application.</param>
-    ''' <param name="cell">Cell address.</param>
-    ''' <param name="value">Value.</param>
-    Private Sub ModVal(xlApp As Microsoft.Office.Interop.Excel.Application, cell As String, value As Object)
-        xlApp.Range(cell).Activate()
-        xlApp.ActiveCell.FormulaR1C1 = value
-        xlApp.ActiveCell.Interior.Color = RGB(0, 176, 240)
-    End Sub
-
-    ''' <summary>
-    ''' Direct value to excel.
-    ''' </summary>
-    ''' <param name="xlApp">Excel application.</param>
-    ''' <param name="cell">Cell address.</param>
-    Friend Sub ClrVal(xlApp As Microsoft.Office.Interop.Excel.Application, cell As String)
-        xlApp.Range(cell).Activate()
-        xlApp.ActiveCell.MergeArea.ClearContents()
-    End Sub
-
-    ''' <summary>
-    ''' Publish string value to excel.
-    ''' </summary>
-    ''' <param name="xlApp">Excel application.</param>
-    ''' <param name="caption">Caption.</param>
-    ''' <param name="cell">Cell address.</param>
-    Friend Sub PubSVal(xlApp As Microsoft.Office.Interop.Excel.Application, caption As String, cell As String)
-        DctVal(xlApp, cell, DtlSInp(caption))
-    End Sub
-
-    ''' <summary>
-    ''' Publish double value to excel.
-    ''' </summary>
-    ''' <param name="xlApp">Excel application.</param>
-    ''' <param name="cell">Cell address.</param>
-    ''' <param name="value">Value.</param>
-    Friend Sub PubDVal(xlApp As Microsoft.Office.Interop.Excel.Application, cell As String, value As Double)
-        If value > 0 Then
-            DctVal(xlApp, cell, value)
-        End If
-    End Sub
-
-    ''' <summary>
-    ''' Publish double mod value to excel.
-    ''' </summary>
-    ''' <param name="xlApp">Excel application.</param>
-    ''' <param name="row">Row number.</param>
-    ''' <param name="name">Name rebar.</param>
-    ''' <param name="weight">Weight rebar.</param>
-    ''' <param name="number">Number rebar.</param>
-    Friend Sub PubDModVal(xlApp As Microsoft.Office.Interop.Excel.Application, row As String, name As String, weight As Double, number As Double)
-        If number > 0 Then
-            DctVal(xlApp, $"AH{row}", name)
-            ModVal(xlApp, $"CM{row}", weight)
-            DctVal(xlApp, $"BA{row}", number)
-        End If
-    End Sub
-
-    ''' <summary>
-    ''' Publish double mod value to excel.
-    ''' </summary>
-    ''' <param name="xlApp">Excel application.</param>
-    ''' <param name="row">Row number.</param>
-    ''' <param name="title">Title rebar.</param>
-    ''' <param name="name">Name rebar.</param>
-    ''' <param name="weight">Weight rebar.</param>
-    ''' <param name="number">Number rebar.</param>
-    Friend Sub PubDModVal(xlApp As Microsoft.Office.Interop.Excel.Application, row As String, title As String, name As String, weight As Double, number As Double)
-        If number > 0 Then
-            DctVal(xlApp, $"X{row}", title)
-            DctVal(xlApp, $"AH{row}", name)
-            ModVal(xlApp, $"CM{row}", weight)
-            DctVal(xlApp, $"BA{row}", number)
-        End If
-    End Sub
-
-    ''' <summary>
-    ''' Publish double mod value to excel.
-    ''' </summary>
-    ''' <param name="xlApp">Excel application.</param>
-    ''' <param name="row">Row number.</param>
-    ''' <param name="d">Diameter.</param>
-    ''' <param name="title">Title rebar.</param>
-    ''' <param name="name">Name rebar.</param>
-    ''' <param name="weight">Weight rebar.</param>
-    ''' <param name="number">Number rebar.</param>
-    Friend Sub PubDModVal(xlApp As Microsoft.Office.Interop.Excel.Application, row As String, d As String, title As String, name As String, weight As Double, number As Double)
-        If number > 0 Then
-            DctVal(xlApp, $"S{row}", d)
-            DctVal(xlApp, $"X{row}", title)
-            DctVal(xlApp, $"AH{row}", name)
-            ModVal(xlApp, $"CM{row}", weight)
-            DctVal(xlApp, $"BA{row}", number)
-        End If
-    End Sub
 #End Region
 
 #Region "Timer"
@@ -395,13 +387,13 @@ Friend Module Common
     End Sub
 
     ''' <summary>
-    ''' Header double input.
+    ''' Header count input.
     ''' </summary>
     ''' <param name="caption">Caption.</param>
     ''' <returns>Input value.</returns>
-    Friend Function HdrDInp(caption As String)
+    Friend Function HdrNInp(caption As String) As Integer
         Intro()
-        Return DtlDInp(caption)
+        Return DtlNInp(caption)
     End Function
 
     ''' <summary>
@@ -414,33 +406,19 @@ Friend Module Common
     End Sub
 
     ''' <summary>
-    ''' Header double warning.
-    ''' </summary>
-    ''' <param name="caption">Caption.</param>
-    Friend Function HdrDWrng(caption As String)
-        Intro()
-        PrefSel(caption)
-        Return Val(ReadLine)
-    End Function
-
-    ''' <summary>
-    ''' Header double error.
-    ''' </summary>
-    ''' <param name="caption">Caption.</param>
-    Friend Function HdrDErr(caption As String)
-        Intro()
-        PrefWrng(caption)
-        Return Val(ReadLine)
-    End Function
-
-    ''' <summary>
-    ''' Detail double input.
+    ''' Detail count input: a whole number, 0 or more (empty = 0). Asks again until it is one.
     ''' </summary>
     ''' <param name="caption">Caption.</param>
     ''' <returns>Input value.</returns>
-    Friend Function DtlDInp(caption As String)
-        PrefInp(caption)
-        Return Val(ReadLine)
+    Friend Function DtlNInp(caption As String) As Integer
+        Do
+            PrefInp(caption)
+            Dim n As Integer
+            If ParseCount(ReadInput(), n) Then
+                Return n
+            End If
+            CountError()
+        Loop
     End Function
 
     ''' <summary>
@@ -448,21 +426,57 @@ Friend Module Common
     ''' </summary>
     ''' <param name="caption">Caption.</param>
     ''' <returns>Input value.</returns>
-    Friend Function DtlSInp(caption As String)
+    Friend Function DtlSInp(caption As String) As String
         PrefInp(caption)
-        Return ReadLine.ToString()
+        Return ReadInput()
     End Function
 
     ''' <summary>
-    ''' Detail double input description.
+    ''' Detail count input with a description. Asks again until it is a whole number, 0 or more.
     ''' </summary>
     ''' <param name="caption">Caption.</param>
     ''' <param name="description">Description.</param>
     ''' <returns>Input value.</returns>
-    Friend Function DtlDInpDesc(caption As String, description As String)
-        InpSty(caption)
-        SfxDesc(description)
-        Return Val(ReadLine)
+    Friend Function DtlNInpDesc(caption As String, description As String) As Integer
+        Do
+            InpSty(caption)
+            SfxDesc(description)
+            Dim n As Integer
+            If ParseCount(ReadInput(), n) Then
+                Return n
+            End If
+            CountError()
+        Loop
+    End Function
+
+    ''' <summary>
+    ''' Say what a count must look like.
+    ''' </summary>
+    Private Sub CountError()
+        ErrSty(vbTab & $"0 以上の整数を入力してください（最大 {MAX_COUNT}）。" & vbCrLf)
+    End Sub
+
+    ''' <summary>
+    ''' Wait for a key, when there is a console to read from.
+    ''' </summary>
+    Friend Sub WaitKey()
+        Try
+            ReadKey(True)
+        Catch ex As InvalidOperationException
+            ' input redirected: nothing to wait for
+        End Try
+    End Sub
+
+    ''' <summary>
+    ''' Read a line; end the app when the input is closed.
+    ''' </summary>
+    ''' <returns>Line typed.</returns>
+    Private Function ReadInput() As String
+        Dim line = ReadLine()
+        If line Is Nothing Then
+            Environment.Exit(0)
+        End If
+        Return line
     End Function
 #End Region
 End Module

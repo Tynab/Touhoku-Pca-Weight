@@ -1,0 +1,52 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Check that the version is the same everywhere
+        shell: pwsh
+        run: |
+          $asm = Get-Content "Touhoku Pca Weight/My Project/AssemblyInfo.vb" -Raw
+          $proj = Get-Content "Touhoku Pca Weight/Touhoku Pca Weight.vbproj" -Raw
+          $setup = Get-Content "Touhoku Pca Weight Setup/Touhoku Pca Weight Setup.vdproj" -Raw
+          $found = [ordered]@{
+            AssemblyVersion     = [regex]::Match($asm, '(?m)^<Assembly: AssemblyVersion\("([0-9.]+)"\)>').Groups[1].Value
+            AssemblyFileVersion = [regex]::Match($asm, '(?m)^<Assembly: AssemblyFileVersion\("([0-9.]+)"\)>').Groups[1].Value
+            ApplicationVersion  = [regex]::Match($proj, '<ApplicationVersion>([0-9.]+)</ApplicationVersion>').Groups[1].Value
+            ProductVersion      = [regex]::Match($setup, '"ProductVersion" = "8:([0-9.]+)"').Groups[1].Value
+          }
+          $found.GetEnumerator() | ForEach-Object { "{0} = {1}" -f $_.Key, $_.Value }
+          $short = $found.Values | ForEach-Object {
+            if (-not $_) { throw "A version was not found." }
+            ([version]$_).ToString(3)
+          } | Sort-Object -Unique
+          if (@($short).Count -ne 1) { throw "Versions differ: $($short -join ', ')" }
+
+      - uses: NuGet/setup-nuget@v2
+
+      - name: Restore packages
+        run: nuget restore "Touhoku Pca Weight/packages.config" -PackagesDirectory packages
+
+      - name: Build the app
+        run: msbuild "Touhoku Pca Weight\Touhoku Pca Weight.vbproj" /p:Configuration=Release /v:minimal
+
+      - name: Test
+        run: dotnet test "Touhoku Pca Weight.Tests\Touhoku Pca Weight.Tests.vbproj" -c Release --logger "console;verbosity=normal"

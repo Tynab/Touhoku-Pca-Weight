@@ -57,7 +57,7 @@
     <OptionCompare>Binary</OptionCompare>
   </PropertyGroup>
   <PropertyGroup>
-    <OptionStrict>Off</OptionStrict>
+    <OptionStrict>On</OptionStrict>
   </PropertyGroup>
   <PropertyGroup>
     <OptionInfer>On</OptionInfer>
@@ -80,6 +80,7 @@
     <Reference Include="System.Xml.Linq" />
     <Reference Include="System.Data.DataSetExtensions" />
     <Reference Include="System.Net.Http" />
+    <Reference Include="System.Web.Extensions" />
   </ItemGroup>
   <ItemGroup>
     <Import Include="Microsoft.VisualBasic" />
@@ -115,6 +116,13 @@
       <DependentUpon>Settings.settings</DependentUpon>
       <DesignTimeSharedInput>True</DesignTimeSharedInput>
     </Compile>
+    <Compile Include="Script\Core\InputParser.vb" />
+    <Compile Include="Script\Core\Licence.vb" />
+    <Compile Include="Script\Core\SheetNames.vb" />
+    <Compile Include="Script\Core\UpdateRules.vb" />
+    <Compile Include="Script\Core\WritePlan.vb" />
+    <Compile Include="Script\ExcelSession.vb" />
+    <Compile Include="Script\Updater.vb" />
     <Compile Include="Script\Common.vb" />
     <Compile Include="Script\Constant.vb" />
     <Compile Include="Script\Service.vb" />
