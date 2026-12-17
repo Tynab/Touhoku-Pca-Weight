@@ -11,29 +11,14 @@ Imports System.Windows.Forms
 Friend Module Common
 #Region "Helper"
     ''' <summary>
-    ''' Check internet connection.
-    ''' </summary>
-    ''' <returns>Connection state.</returns>
-    Private Function IsNetAvail()
-        Dim objResp As WebResponse
-        Try
-            objResp = WebRequest.Create(New Uri(My.Resources.link_base)).GetResponse
-            objResp.Close()
-            objResp = Nothing
-            Return True
-        Catch ex As Exception
-            Return False
-        End Try
-    End Function
-
-    ''' <summary>
     ''' Check update.
     ''' </summary>
     Private Sub ChkUpd()
         HdrSty("アップデートの確認...")
-        If IsNetAvail() AndAlso Not (New WebClient).DownloadString(My.Resources.link_ver).Contains(My.Resources.app_ver) Then
+        Dim info As UpdateInfo = Nothing
+        If TryGetUpdate(info) Then
             MsgBox($"「{My.Resources.app_true_name}」新しいバージョンが利用可能！", 262144, Title:="更新")
-            Dim frmUpd = New FrmUpdate
+            Dim frmUpd = New FrmUpdate With {.Pending = info}
             frmUpd.ShowDialog()
         End If
     End Sub

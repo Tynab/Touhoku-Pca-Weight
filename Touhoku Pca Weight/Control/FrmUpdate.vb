@@ -7,6 +7,16 @@ Imports System.Windows.Forms.Keys
 Public Class FrmUpdate
 #Region "Fields"
     Private ReadOnly _wc As New WebClient
+    Private _ok As Boolean
+    Private _lastProgress As Date
+    Private Const STALL_SECONDS As Integer = 60
+#End Region
+
+#Region "Properties"
+    ''' <summary>
+    ''' Update to download, set by the caller before ShowDialog.
+    ''' </summary>
+    Friend Property Pending As UpdateInfo
 #End Region
 
 #Region "Overridden"
@@ -36,25 +46,51 @@ Public Class FrmUpdate
     ' Shown frm
     Private Sub FrmUpdate_Shown(sender As Object, e As EventArgs) Handles MyBase.Shown
         FIFrm()
+        If Pending Is Nothing Then
+            Close()
+            Return
+        End If
         CrtDirAdv(FRNT_PATH)
         DelFileAdv(FILE_SETUP_ADR)
+        _lastProgress = Now
         tmrMain.StrtAdv()
         AddHandler _wc.DownloadProgressChanged, AddressOf Upd_DownloadProgressChanged
-        _wc.DownloadFileAsync(New Uri(_wc.DownloadString(My.Resources.link_app)), FILE_SETUP_ADR)
+        AddHandler _wc.DownloadFileCompleted, AddressOf Upd_DownloadFileCompleted
+        _wc.DownloadFileAsync(Pending.Url, FILE_SETUP_ADR)
     End Sub
 
     ' Update download progress
     Private Sub Upd_DownloadProgressChanged(sender As Object, e As DownloadProgressChangedEventArgs)
-        lblCapacity.Text = String.Format("{0} MB / {1} MB", (e.BytesReceived / 1024D / 1024D).ToString("0.00"), (e.TotalBytesToReceive / 1024D / 1024D).ToString("0.00"))
-        lblPercent.Text = $"{e.ProgressPercentage}%"
-        pnlProgressBar.Width = CInt(Ceiling(e.ProgressPercentage * Width / 100D))
+        _lastProgress = Now
+        If e.TotalBytesToReceive > 0 Then
+            lblCapacity.Text = String.Format("{0} MB / {1} MB", (e.BytesReceived / 1024D / 1024D).ToString("0.00"), (e.TotalBytesToReceive / 1024D / 1024D).ToString("0.00"))
+            lblPercent.Text = $"{e.ProgressPercentage}%"
+            pnlProgressBar.Width = Max(1, CInt(Ceiling(e.ProgressPercentage * Width / 100D)))
+        Else
+            lblCapacity.Text = String.Format("{0} MB", (e.BytesReceived / 1024D / 1024D).ToString("0.00"))
+        End If
+    End Sub
+
+    ' Download finished: keep the installer only if it arrived whole and matches its SHA-256
+    Private Sub Upd_DownloadFileCompleted(sender As Object, e As System.ComponentModel.AsyncCompletedEventArgs)
+        tmrMain.StopAdv()
+        _ok = Not e.Cancelled AndAlso e.Error Is Nothing AndAlso IsFileSha256(FILE_SETUP_ADR, Pending.Sha256)
+        If Not _ok Then
+            Try
+                DelFileAdv(FILE_SETUP_ADR)
+            Catch ex As Exception
+            End Try
+            MsgBox("アップデートのダウンロードまたは検証に失敗しました。後でもう一度お試しください。", MsgBoxStyle.MsgBoxSetForeground Or MsgBoxStyle.Exclamation, Title:="更新")
+        End If
+        Close()
     End Sub
 
     ' tmr main
     Private Sub TmrMain_Tick(sender As Object, e As EventArgs) Handles tmrMain.Tick
-        If lblPercent.Text = "100%" Then
+        ' Give up when no data has arrived for STALL_SECONDS
+        If (Now - _lastProgress).TotalSeconds > STALL_SECONDS Then
             tmrMain.StopAdv()
-            Close()
+            _wc.CancelAsync()
         End If
     End Sub
 
@@ -65,8 +101,11 @@ Public Class FrmUpdate
 
     ' Closed frm
     Private Sub FrmUpdate_FormClosed(sender As Object, e As FormClosedEventArgs) Handles MyBase.FormClosed
-        Start(FILE_SETUP_ADR)
-        KillPrcs(My.Resources.app_name)
+        _wc.Dispose()
+        If _ok Then
+            Start(FILE_SETUP_ADR)
+            KillPrcs(My.Resources.app_name)
+        End If
     End Sub
 #End Region
 End Class
