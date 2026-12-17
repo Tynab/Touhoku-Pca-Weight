@@ -133,8 +133,8 @@ Partial Class FrmUpdate
         Me.MinimizeBox = False
         Me.Name = "FrmUpdate"
         Me.Opacity = 0R
-        Me.ShowInTaskbar = False
-        Me.StartPosition = System.Windows.Forms.FormStartPosition.Manual
+        Me.ShowInTaskbar = True
+        Me.StartPosition = System.Windows.Forms.FormStartPosition.CenterScreen
         Me.Text = "更新中..."
         Me.TopMost = True
         Me.pnlMain.ResumeLayout(False)
